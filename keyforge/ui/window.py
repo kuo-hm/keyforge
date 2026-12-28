@@ -24,7 +24,10 @@ from keyforge.models import (
     CATEGORIES_ORDER,
     BuiltinShortcut,
     CustomShortcut,
+    find_combo_owners,
     find_conflicts,
+    normalize_combo,
+    remove_combo_from_others,
 )
 from keyforge.ui.custom_dialog import CustomShortcutDialog
 from keyforge.ui.recorder_dialog import KeyRecorderDialog
@@ -65,9 +68,22 @@ class KeyForgeWindow(Adw.ApplicationWindow):
         sidebar_box.set_margin_start(8)
         sidebar_box.set_margin_end(8)
 
+        search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+
         self._search_entry = Gtk.SearchEntry(placeholder_text="Search shortcuts or keys...")
+        self._search_entry.set_hexpand(True)
         self._search_entry.connect("search-changed", self._on_search_changed)
-        sidebar_box.append(self._search_entry)
+        search_row.append(self._search_entry)
+
+        search_rec_btn = Gtk.Button(
+            icon_name="input-keyboard-symbolic",
+            tooltip_text="Search by pressing a key combination",
+        )
+        search_rec_btn.add_css_class("flat")
+        search_rec_btn.connect("clicked", self._on_record_search)
+        search_row.append(search_rec_btn)
+
+        sidebar_box.append(search_row)
 
         cat_scroll = Gtk.ScrolledWindow()
         cat_scroll.set_vexpand(True)
@@ -136,6 +152,29 @@ class KeyForgeWindow(Adw.ApplicationWindow):
         self._search_query = entry.get_text().strip().lower()
         self._rebuild_list()
 
+    def _lookup_owners(
+        self,
+        combo: str,
+        exclude_builtin: str | None = None,
+        exclude_custom_id: str | None = None,
+    ) -> list[str]:
+        return find_combo_owners(
+            combo,
+            self._builtins,
+            self._customs,
+            exclude_builtin=exclude_builtin,
+            exclude_custom_id=exclude_custom_id,
+        )
+
+    def _on_record_search(self, _btn: Gtk.Button) -> None:
+        dlg = KeyRecorderDialog(
+            self._search_entry.get_text(),
+            lambda combo: self._search_entry.set_text(combo),
+            conflict_lookup=lambda c: self._lookup_owners(c),
+            allow_reassign=False,
+        )
+        dlg.present(self)
+
     def _on_category_selected(self, _box: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if row is None:
             return
@@ -188,11 +227,17 @@ class KeyForgeWindow(Adw.ApplicationWindow):
         if selected_row is not None:
             self._cat_list.select_row(selected_row)
 
-    def _matches_search(self, text_parts: list[str]) -> bool:
+    def _matches_search(self, text_parts: list[str], bindings: list[str] | None = None) -> bool:
         if not self._search_query:
             return True
         hay = " ".join(text_parts).lower()
-        return self._search_query in hay
+        if self._search_query in hay:
+            return True
+        if "+" in self._search_query and bindings:
+            norm_query = normalize_combo(self._search_query)
+            if norm_query and any(norm_query in normalize_combo(b) for b in bindings):
+                return True
+        return False
 
     def _rebuild_list(self) -> None:
         while True:
@@ -206,7 +251,7 @@ class KeyForgeWindow(Adw.ApplicationWindow):
             visible_customs = [
                 c
                 for c in self._customs
-                if self._matches_search([c.name, c.key, c.value, c.action_type])
+                if self._matches_search([c.name, c.key, c.value, c.action_type], [c.key])
             ]
             if self._selected_category == "Custom" or visible_customs:
                 group = Adw.PreferencesGroup(
@@ -236,7 +281,8 @@ class KeyForgeWindow(Adw.ApplicationWindow):
                 ):
                     continue
                 if not self._matches_search(
-                    [item.label, item.var_name, item.category, *item.bindings]
+                    [item.label, item.var_name, item.category, *item.bindings],
+                    item.bindings,
                 ):
                     continue
                 by_cat.setdefault(item.category, []).append(item)
@@ -311,9 +357,32 @@ class KeyForgeWindow(Adw.ApplicationWindow):
 
         def on_record(_btn: Gtk.Button) -> None:
             initial = item.bindings[0] if item.bindings else ""
+
+            def on_recorded(combo: str) -> None:
+                removed = (
+                    remove_combo_from_others(
+                        combo,
+                        self._builtins,
+                        self._customs,
+                        exclude_builtin=item.var_name,
+                    )
+                    if combo
+                    else []
+                )
+                entry.set_text(combo)
+                if removed:
+                    self._rebuild_list()
+                    self._rebuild_sidebar()
+                    self._update_conflicts()
+                    self.show_toast(
+                        f"Reassigned {combo} (removed from {', '.join(removed)})"
+                    )
+
             dlg = KeyRecorderDialog(
                 initial,
-                lambda combo: entry.set_text(combo),
+                on_recorded,
+                conflict_lookup=lambda c: self._lookup_owners(c, exclude_builtin=item.var_name),
+                allow_reassign=True,
             )
             dlg.present(self)
 
@@ -339,6 +408,7 @@ class KeyForgeWindow(Adw.ApplicationWindow):
             custom.enabled = sw.get_active()
             self._dirty = True
             self._update_conflicts()
+            self.apply_and_reload()
 
         switch.connect("notify::active", on_toggle)
 
@@ -369,15 +439,34 @@ class KeyForgeWindow(Adw.ApplicationWindow):
         self._conflict_banner.set_revealed(True)
 
     def open_add_custom(self) -> None:
-        dlg = CustomShortcutDialog(None, self._on_custom_added)
+        dlg = CustomShortcutDialog(
+            None,
+            self._on_custom_added,
+            conflict_lookup=lambda c: self._lookup_owners(c),
+        )
         dlg.present(self)
 
     def _on_custom_added(self, new_item: CustomShortcut) -> None:
         self._customs.append(new_item)
+        removed = (
+            remove_combo_from_others(
+                new_item.key,
+                self._builtins,
+                self._customs,
+                exclude_custom_id=new_item.id,
+            )
+            if new_item.enabled and new_item.key
+            else []
+        )
         self._dirty = True
         self._rebuild_sidebar()
         self._rebuild_list()
         self._update_conflicts()
+        self.apply_and_reload()
+        if removed:
+            self.show_toast(
+                f"Reassigned {new_item.key} (removed from {', '.join(removed)})"
+            )
 
     def _open_edit_custom(self, existing: CustomShortcut) -> None:
         def on_saved(updated: CustomShortcut) -> None:
@@ -385,12 +474,31 @@ class KeyForgeWindow(Adw.ApplicationWindow):
                 if item.id == updated.id:
                     self._customs[idx] = updated
                     break
+            removed = (
+                remove_combo_from_others(
+                    updated.key,
+                    self._builtins,
+                    self._customs,
+                    exclude_custom_id=updated.id,
+                )
+                if updated.enabled and updated.key
+                else []
+            )
             self._dirty = True
             self._rebuild_sidebar()
             self._rebuild_list()
             self._update_conflicts()
+            self.apply_and_reload()
+            if removed:
+                self.show_toast(
+                    f"Reassigned {updated.key} (removed from {', '.join(removed)})"
+                )
 
-        dlg = CustomShortcutDialog(existing, on_saved)
+        dlg = CustomShortcutDialog(
+            existing,
+            on_saved,
+            conflict_lookup=lambda c: self._lookup_owners(c, exclude_custom_id=existing.id),
+        )
         dlg.present(self)
 
     def _delete_custom(self, target: CustomShortcut) -> None:
@@ -399,6 +507,7 @@ class KeyForgeWindow(Adw.ApplicationWindow):
         self._rebuild_sidebar()
         self._rebuild_list()
         self._update_conflicts()
+        self.apply_and_reload()
 
     def apply_and_reload(self) -> None:
         save_hypr_vars(DEFAULT_OVERRIDES_PATH, self._builtins, self._non_kb_overrides)

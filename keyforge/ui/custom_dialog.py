@@ -21,9 +21,9 @@ ACTION_TYPES = [
 ]
 
 COPILOT_PRESETS = [
-    ("Antigravity", "Focus / Launch Antigravity", "SUPER + SHIFT + F23", "exec", f"{Path.home()}/.config/caelestia/scripts/open_ai_chat.py Antigravity"),
-    ("ChatGPT", "Focus / Launch ChatGPT", "SUPER + SHIFT + F23", "exec", f"{Path.home()}/.config/caelestia/scripts/open_ai_chat.py ChatGPT"),
-    ("Kitty", "Open Kitty Terminal", "SUPER + SHIFT + F23", "exec", "kitty"),
+    ("Antigravity", "Focus / Launch Antigravity", "SUPER + SHIFT + code:201", "exec", f"{Path.home()}/.config/caelestia/scripts/open_ai_chat.py Antigravity"),
+    ("ChatGPT", "Focus / Launch ChatGPT", "SUPER + SHIFT + code:201", "exec", f"{Path.home()}/.config/caelestia/scripts/open_ai_chat.py ChatGPT"),
+    ("Kitty", "Open Kitty Terminal", "SUPER + SHIFT + code:201", "exec", "kitty"),
 ]
 
 
@@ -34,10 +34,12 @@ class CustomShortcutDialog(Adw.Dialog):
         self,
         existing: CustomShortcut | None,
         on_save: Callable[[CustomShortcut], None],
+        conflict_lookup: Callable[[str], list[str]] | None = None,
     ) -> None:
         super().__init__()
         self._existing = existing
         self._on_save = on_save
+        self._conflict_lookup = conflict_lookup
 
         self.set_title("Edit Custom Shortcut" if existing else "Add Custom Shortcut")
         self.set_content_width(500)
@@ -90,7 +92,7 @@ class CustomShortcutDialog(Adw.Dialog):
         self._name_row.set_text(existing.name if existing else "")
         main_group.add(self._name_row)
 
-        self._key_row = Adw.EntryRow(title="Key Combination (e.g. SUPER + SHIFT + F23)")
+        self._key_row = Adw.EntryRow(title="Key Combination (e.g. SUPER + SHIFT + code:201)")
         self._key_row.set_text(existing.key if existing else "")
         rec_btn = Gtk.Button(icon_name="input-keyboard-symbolic", tooltip_text="Record Shortcut")
         rec_btn.set_valign(Gtk.Align.CENTER)
@@ -166,6 +168,8 @@ class CustomShortcutDialog(Adw.Dialog):
         dlg = KeyRecorderDialog(
             self._key_row.get_text(),
             lambda combo: self._key_row.set_text(combo),
+            conflict_lookup=self._conflict_lookup,
+            allow_reassign=True,
         )
         dlg.present(self)
 

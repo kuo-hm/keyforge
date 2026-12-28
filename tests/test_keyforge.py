@@ -22,9 +22,12 @@ from keyforge.lua_store import (
 from keyforge.models import (
     BuiltinShortcut,
     CustomShortcut,
+    find_combo_owners,
     find_conflicts,
     gdk_key_to_hypr,
     normalize_combo,
+    remove_combo_from_others,
+    xkb_keysym_name,
 )
 
 
@@ -33,6 +36,14 @@ class TestModels(unittest.TestCase):
         self.assertEqual(
             gdk_key_to_hypr("F23", {"ctrl": False, "super": True, "alt": False, "shift": True}),
             "SUPER + SHIFT + F23",
+        )
+        self.assertEqual(xkb_keysym_name(0x10081247), "XF86Assistant")
+        self.assertEqual(
+            gdk_key_to_hypr(
+                xkb_keysym_name(0x10081247),
+                {"ctrl": False, "super": True, "alt": False, "shift": True},
+            ),
+            "SUPER + SHIFT + XF86Assistant",
         )
         self.assertEqual(
             gdk_key_to_hypr("slash", {"ctrl": False, "super": True, "alt": False, "shift": False}),
@@ -57,6 +68,25 @@ class TestModels(unittest.TestCase):
         conflicts = find_conflicts([b1], [c1])
         self.assertIn("SUPER + t", conflicts)
         self.assertEqual(len(conflicts["SUPER + t"]), 2)
+
+    def test_find_and_remove_combo_owners(self) -> None:
+        b1 = BuiltinShortcut("kbTerminal", "Open Terminal", "Apps", ["SUPER + T"], ["SUPER + T"])
+        b2 = BuiltinShortcut("kbBrowser", "Open Browser", "Apps", ["SUPER + W"], ["SUPER + W"])
+        c1 = CustomShortcut(id="c1", name="My Term", key="super + t", action_type="exec", value="kitty")
+
+        owners = find_combo_owners("SUPER + T", [b1, b2], [c1], exclude_custom_id="other")
+        self.assertEqual(owners, ["Open Terminal", "My Term"])
+
+        removed = remove_combo_from_others("SUPER + T", [b1, b2], [c1], exclude_custom_id="c1")
+        self.assertEqual(removed, ["Open Terminal"])
+        self.assertEqual(b1.bindings, [])
+        self.assertEqual(b2.bindings, ["SUPER + W"])
+        self.assertTrue(c1.enabled)
+
+        removed2 = remove_combo_from_others("SUPER + T", [b1, b2], [c1], exclude_builtin="kbBrowser")
+        self.assertEqual(removed2, ["My Term"])
+        self.assertFalse(c1.enabled)
+        self.assertEqual(c1.key, "")
 
 
 class TestLuaStore(unittest.TestCase):
@@ -123,6 +153,7 @@ class TestLuaStore(unittest.TestCase):
             self.assertEqual(loaded[0].key, "SUPER + SHIFT + F23")
 
             lua_text = lua_path.read_text(encoding="utf-8")
+            self.assertIn('hl.define_submap("keyforge_record"', lua_text)
             self.assertIn('hl.bind("SUPER + SHIFT + F23", hl.dsp.exec_cmd("/usr/local/bin/antigravity"), { locked = true })', lua_text)
             self.assertIn('hl.bind("SUPER + Space", hl.dsp.global("caelestia:launcher"))', lua_text)
             self.assertNotIn("Disabled", lua_text)

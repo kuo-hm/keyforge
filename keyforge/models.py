@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ctypes
 import uuid
 
 
@@ -260,6 +261,60 @@ def find_conflicts(
     return {k: names for k, names in seen.items() if len(names) > 1}
 
 
+def find_combo_owners(
+    combo: str,
+    builtins: list[BuiltinShortcut],
+    customs: list[CustomShortcut],
+    exclude_builtin: str | None = None,
+    exclude_custom_id: str | None = None,
+) -> list[str]:
+    """Return display names of other shortcuts that currently bind `combo`."""
+    target = normalize_combo(combo)
+    if not target:
+        return []
+    owners: list[str] = []
+    for item in builtins:
+        if item.modifier_only or item.var_name == exclude_builtin:
+            continue
+        if any(normalize_combo(b) == target for b in item.bindings):
+            owners.append(item.label)
+    for custom in customs:
+        if not custom.enabled or custom.id == exclude_custom_id:
+            continue
+        if normalize_combo(custom.key) == target:
+            owners.append(custom.name or custom.value or custom.key)
+    return owners
+
+
+def remove_combo_from_others(
+    combo: str,
+    builtins: list[BuiltinShortcut],
+    customs: list[CustomShortcut],
+    exclude_builtin: str | None = None,
+    exclude_custom_id: str | None = None,
+) -> list[str]:
+    """Remove `combo` from any other built-in or custom shortcuts and return their names."""
+    target = normalize_combo(combo)
+    if not target:
+        return []
+    removed: list[str] = []
+    for item in builtins:
+        if item.modifier_only or item.var_name == exclude_builtin:
+            continue
+        filtered = [b for b in item.bindings if normalize_combo(b) != target]
+        if len(filtered) != len(item.bindings):
+            item.bindings = filtered
+            removed.append(item.label)
+    for custom in customs:
+        if not custom.enabled or custom.id == exclude_custom_id:
+            continue
+        if normalize_combo(custom.key) == target:
+            custom.key = ""
+            custom.enabled = False
+            removed.append(custom.name or custom.value or target)
+    return removed
+
+
 def gdk_key_to_hypr(keyname: str, state_flags: dict[str, bool]) -> str:
     """Convert a GDK keyval name and modifier flags into Hyprland Lua keybind syntax."""
     if not keyname or keyname in MODIFIER_KEYVALS:
@@ -283,3 +338,25 @@ def gdk_key_to_hypr(keyname: str, state_flags: dict[str, bool]) -> str:
         mapped = keyname
 
     return " + ".join([*mods, mapped])
+
+
+_XKB_LIB: ctypes.CDLL | None = None
+_XKB_LOAD_ATTEMPTED = False
+
+
+def xkb_keysym_name(keyval: int) -> str:
+    """Resolve an XKB keysym integer (e.g. 0x10081247 -> 'XF86Assistant') via libxkbcommon."""
+    global _XKB_LIB, _XKB_LOAD_ATTEMPTED
+    if not _XKB_LOAD_ATTEMPTED:
+        _XKB_LOAD_ATTEMPTED = True
+        try:
+            _XKB_LIB = ctypes.CDLL("libxkbcommon.so.0")
+        except OSError:
+            _XKB_LIB = None
+    if _XKB_LIB is None:
+        return ""
+    buf = ctypes.create_string_buffer(64)
+    length = _XKB_LIB.xkb_keysym_get_name(ctypes.c_uint32(keyval), buf, len(buf))
+    if length <= 0:
+        return ""
+    return buf.value.decode("utf-8", errors="ignore")
